@@ -52,17 +52,28 @@ Arms:
   at +100 bps take-profit, on a 120 bps trailing stop armed at
   +40 bps, or a -200 bps hard stop. In dev mode ride wide (-250 bps
   hard stop, 150 bps trail armed at +50 bps, no take-profit).
+  After an exit empties the book, the arm waits 30 bars before it
+  may buy again, so a whipsaw cannot trigger an immediate re-entry.
 * momentum: buy 400 USDC when the 60-bar return is +100 bps or
   better (a confirmed rise, not a one-bar flicker). In race mode
   exit at +60 bps take-profit, on a 150 bps trailing stop armed at
   +50 bps, or a -120 bps hard stop; in dev mode ride wide like the
   core. This is the arm that catches a recovery the core missed, and
-  the arm that rides a steady rise.
+  the arm that rides a steady rise. It waits out the same 30-bar
+  cooldown after an exit before it may buy again.
 
 Cash discipline: the core and momentum arms always leave 100 USDC
 of cash untouched, so the grind can always buy at least one lot;
 no arm can strand the others. Every order caps slippage at 100 bps past
 the close it was decided on. At most one order per reply.
+
+Re-entry discipline: an exit that empties a big-move arm's book
+starts a 30-bar cooldown for that arm. The market just moved
+against the arm's read, so buying straight back in would chase
+the same move twice; the arm only re-enters on a fresh signal
+after the cooldown has passed. The grind has no cooldown -- its
+lot quota and the 20-trade guardrail already cap how often it
+can fire, and its exits are routine mean rides, not failed reads.
 
 Determinism: the only state is the closes the harness sent, the
 fills it reported, and the account it reports. Arithmetic is IEEE
@@ -80,7 +91,7 @@ SYMBOL = "CBBTC"
 
 SWITCH_BAR = 240          # bars 0..239 race mode, bars 240+ dev mode
 
-# Grind arm: 100 USDC lots fading EMA(8).
+# Grind arm: 100 USDC lots riding EMA(8).
 GRIND_DIP_BPS = 1         # buy when close is this far over EMA(8)
 GRIND_URGENT_DIP_BPS = 0  # after bar 200, buy on any dip at all
 GRIND_URGENT_BAR = 200    # urgency starts here if the quota is unmet
@@ -91,7 +102,7 @@ GRIND_TS_BARS = 10        # sell the book after this many bars held
 GRIND_URGENT_TS_BARS = 5  # ... or this many, once urgent
 GRIND_LOT = 100_000_000   # 100 USDC, the minimum buy notional
 GRIND_MAX_LOTS = 2        # at most 2 lots open at once
-GRIND_LADDER_BPS = 20     # the 2nd lot only when 20 bps under the 1st lot's cost
+GRIND_LADDER_BPS = 20     # the 2nd lot only when 20 bps over the 1st lot's cost
 GRIND_QUOTA = 26          # stop new grind lots after this many fills
 GRIND_MIN_TRADES = 20     # the race guardrail: this many trades
 GRIND_DOWN_BPS = -50      # skip grind buys while the 60-bar return is worse
@@ -106,6 +117,7 @@ CORE_TRAIL_BPS = 120      # trailing stop, armed once +40 bps in profit
 CORE_ARM_BPS = 40         # ... armed at this gain
 CORE_SL_BPS = 200         # hard stop
 CORE_TP_BPS = 100         # take profit at +100 bps over average cost (race mode)
+CORE_COOLDOWN_BARS = 30   # bars to wait after a core exit before buying again
 
 # Momentum arm: confirmed 60-bar rise.
 MOM_R60_BPS = 100          # buy when the 60-bar return is this far up
@@ -114,6 +126,14 @@ MOM_TRAIL_BPS = 150       # trailing stop, armed once +50 bps in profit
 MOM_ARM_BPS = 50          # ... armed at this gain
 MOM_SL_BPS = 120         # hard stop
 MOM_TP_BPS = 60          # take profit at +60 bps over average cost (race mode)
+MOM_COOLDOWN_BARS = 30    # bars to wait after a momentum exit before buying again
+
+# Dev-mode exits, shared by the core and momentum arms: ride wide with
+# no take-profit, so the gate grade captures the window's drift
+# instead of banking it in slices.
+DEV_SL_BPS = 250          # dev-mode hard stop
+DEV_ARM_BPS = 50          # dev-mode trailing stop arms at this gain
+DEV_TRAIL_BPS = 150       # dev-mode trailing stop distance
 
 CASH_RESERVE = 100_000_000  # cash the core/momentum arms never touch
 MAX_SLIPPAGE_BPS = 100    # 1% past the close the order was decided on
@@ -226,6 +246,35 @@ class Bot:
     def _book_of(self, arm):
         return {"grind": self.grind, "core": self.core, "mom": self.mom}[arm]
 
+    def _trail_bps(self, book, close):
+        """How far the close has fallen from the highest close since
+        the book's first lot filled, in basis points. Zero while the
+        book is still at its peak; grows as the price gives back its
+        gains. Both big-move arms trail from the same peak, so the
+        computation lives here once instead of once per arm."""
+        peak = max(self.closes[book.first_bar:])
+        return (peak / close - 1) * 10000
+
+    def _wide_exit(self, state, book, gain, trail, tag, held):
+        """Dev-mode exit shared by the core and momentum arms. There
+        is no take-profit here on purpose: past bar 240 the grade
+        only cares whether the window ends up, so a book rides until
+        the hard stop or the trailing stop takes it out. Returns the
+        sell order when the book should close, else None."""
+        if gain <= -DEV_SL_BPS or (gain >= DEV_ARM_BPS
+                                   and trail >= DEV_TRAIL_BPS):
+            if self._sell_ok(state, book.qty, held):
+                return self._sell(book.qty, tag, held)
+        return None
+
+    def _reentry_ok(self, state, last_exit, cooldown):
+        """True once enough bars have passed since this arm's last
+        exit closed its book. An exit means the market just moved
+        against the arm's read; buying straight back in would chase
+        the same move a second time, so the arm sits out for a
+        cooldown and only re-enters on a fresh signal."""
+        return state.seq - last_exit >= cooldown
+
     # -- fills -----------------------------------------------------------
     def _apply_fills(self, state, batch):
         """Book lots from fills (never from orders): a rejected order
@@ -332,9 +381,10 @@ class Bot:
         dip = (close / self.ema8.value - 1) * 10000
         if dip >= dip_needed:
             if self.grind.lots:
-                # The 2nd lot only buys a deeper dip, so the book's
-                # average cost improves instead of doubling down at
-                # the same price while the dip is still falling.
+                # The 2nd lot only buys higher than the 1st lot's
+                # cost, so the book's average cost follows the move
+                # up instead of doubling down at the same price
+                # while the rise is still running.
                 first_cost = self.grind.lots[0][1]
                 if (close / first_cost - 1) * 10000 < GRIND_LADDER_BPS:
                     return None
@@ -347,24 +397,21 @@ class Bot:
         if not book.lots:
             return None
         gain = (close / book.avg_cost - 1) * 10000
-        peak = max(self.closes[book.first_bar:])
-        trail = (peak / close - 1) * 10000
-        race = state.seq < SWITCH_BAR
-        if race:
+        trail = self._trail_bps(book, close)
+        if state.seq < SWITCH_BAR:
             if (gain <= -CORE_SL_BPS or gain >= CORE_TP_BPS
                     or (gain >= CORE_ARM_BPS and trail >= CORE_TRAIL_BPS)):
                 if self._sell_ok(state, book.qty, held):
                     return self._sell(book.qty, "s-c", held)
-        else:
-            if (gain <= -250
-                    or (gain >= 50 and trail >= 150)):
-                if self._sell_ok(state, book.qty, held):
-                    return self._sell(book.qty, "s-c", held)
-        return None
+            return None
+        return self._wide_exit(state, book, gain, trail, "s-c", held)
 
     def _core_entry(self, state, close):
         book = self.core
         if len(self.closes) < 61:
+            return None
+        if not self._reentry_ok(state, self.last_core_exit,
+                                CORE_COOLDOWN_BARS):
             return None
         if book.lots:
             # Add the second tranche when the book is well under cost.
@@ -391,24 +438,21 @@ class Bot:
         if not book.lots:
             return None
         gain = (close / book.avg_cost - 1) * 10000
-        peak = max(self.closes[book.first_bar:])
-        trail = (peak / close - 1) * 10000
-        race = state.seq < SWITCH_BAR
-        if race:
+        trail = self._trail_bps(book, close)
+        if state.seq < SWITCH_BAR:
             if (gain <= -MOM_SL_BPS or gain >= MOM_TP_BPS
                     or (gain >= MOM_ARM_BPS and trail >= MOM_TRAIL_BPS)):
                 if self._sell_ok(state, book.qty, held):
                     return self._sell(book.qty, "s-m", held)
-        else:
-            if (gain <= -250
-                    or (gain >= 50 and trail >= 150)):
-                if self._sell_ok(state, book.qty, held):
-                    return self._sell(book.qty, "s-m", held)
-        return None
+            return None
+        return self._wide_exit(state, book, gain, trail, "s-m", held)
 
     def _mom_entry(self, state, close):
         book = self.mom
         if book.lots or len(self.closes) < 61:
+            return None
+        if not self._reentry_ok(state, self.last_mom_exit,
+                                MOM_COOLDOWN_BARS):
             return None
         r60 = (close / self.closes[-61] - 1) * 10000
         if r60 >= MOM_R60_BPS:
