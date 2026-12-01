@@ -150,12 +150,15 @@ class Ema:
         self.value = None
 
     def push(self, close):
-        if self.value is not None:
-            self.value += (2.0 / (self.span + 1)) * (close - self.value)
+        """Feed one close in. Until the span is warm the average is
+        still seeding; after that each close nudges the value by the
+        span's smoothing factor toward the new close."""
+        if self.value is None:
+            self.warm.append(close)
+            if len(self.warm) == self.span:
+                self.value = sum(self.warm) / self.span
             return
-        self.warm.append(close)
-        if len(self.warm) == self.span:
-            self.value = sum(self.warm) / self.span
+        self.value += (2.0 / (self.span + 1)) * (close - self.value)
 
 
 class Book:
@@ -166,29 +169,42 @@ class Book:
 
     @property
     def qty(self):
-        return sum(q for q, _, _ in self.lots)
+        """Total quantity across all open lots."""
+        total = 0
+        for lot_qty, _, _ in self.lots:
+            total += lot_qty
+        return total
 
     @property
     def avg_cost(self):
+        """Volume-weighted average buy price of the open lots."""
         total = self.qty
         if not total:
             return 0.0
-        return sum(q * p for q, p, _ in self.lots) / total
+        cost = 0.0
+        for lot_qty, lot_price, _ in self.lots:
+            cost += lot_qty * lot_price
+        return cost / total
 
     @property
     def first_bar(self):
-        return self.lots[0][2] if self.lots else None
+        """Bar the oldest open lot was filled on, or None when flat."""
+        if not self.lots:
+            return None
+        return self.lots[0][2]
 
     def add(self, qty, price, bar):
+        """Open a lot at the fill price on this bar."""
         self.lots.append([qty, price, bar])
 
     def take(self, qty):
-        """Remove qty from the oldest lots first (FIFO)."""
-        remaining = qty
-        while remaining > 0 and self.lots:
-            take = min(remaining, self.lots[0][0])
-            self.lots[0][0] -= take
-            remaining -= take
+        """Close qty out of the oldest lots first (FIFO), dropping
+        any lot the sale empties entirely."""
+        left = qty
+        while left > 0 and self.lots:
+            taken = min(left, self.lots[0][0])
+            self.lots[0][0] -= taken
+            left -= taken
             if self.lots[0][0] <= 0:
                 self.lots.pop(0)
 
@@ -214,11 +230,13 @@ class Bot:
         return int(state.hello["fees"]["min_notional_quote_units"])
 
     def _sell_ok(self, state, qty, held):
-        """A sell is only sendable when it is worth the minimum notional
-        at the latest close, unless it empties the whole position."""
+        """A sell order is only worth sending when its value at the
+        latest close clears the venue's minimum notional -- unless
+        it sells the whole position, which is always allowed."""
         if qty >= held:
             return True
-        return state.value(SYMBOL, qty) >= self._min_notional(state)
+        worth = state.value(SYMBOL, qty)
+        return worth >= self._min_notional(state)
 
     def _buy(self, notional, tag):
         cid = "%s%d" % (tag, self._next_id)
